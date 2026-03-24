@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "telegram-custom": {
+      "type": "stdio",
+      "command": "bun",
+      "args": ["run", "--cwd", "/path/to/cc-telegram-channel-tutorial/examples/custom-permission-relay", "server.ts"],
+      "env": {
+        "TELEGRAM_BOT_TOKEN": "YOUR_BOT_TOKEN_HERE"
+      }
+    }
+  }
+}
