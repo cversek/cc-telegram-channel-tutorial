@@ -4,7 +4,7 @@
 
 Claude Code v2.1.80+ introduced *Channels* — MCP servers that push external events into running sessions. The official Telegram plugin enables bidirectional messaging and, as of v0.0.2, remote permission relay. This tutorial walks through setup from zero to working, documents every failure mode we encountered, and shows how to build custom channel modifications.
 
-> **CC Version**: v2.1.81+ | **Telegram Plugin**: v0.0.2+ | **Status**: Research Preview
+> **CC Version**: v2.1.81+ | **Telegram Plugin**: v0.0.4+ | **Status**: Research Preview
 
 ---
 
@@ -25,7 +25,7 @@ Claude Code v2.1.80+ introduced *Channels* — MCP servers that push external ev
 
 ## Freshness Notice
 
-> Anthropic ships fast. This tutorial was written **March 23, 2026** against Claude Code v2.1.81 and telegram plugin v0.0.2. The Channels feature is a **research preview** — APIs, plugin interfaces, and launch flags may change without notice.
+> Anthropic ships fast. This tutorial was written **March 23, 2026** and updated **April 8, 2026** (multi-bot setup, DPI workaround) against Claude Code v2.1.89 and telegram plugin v0.0.4. The Channels feature is a **research preview** — APIs, plugin interfaces, and launch flags may change without notice.
 >
 > Always check the official docs first: https://code.claude.com/docs/en/channels
 >
@@ -246,6 +246,157 @@ print(f'Permission relay: {gb.get(\"tengu_harbor_permissions\", False)}')
 ```
 
 Both should print `True`.
+
+---
+
+## Multiple Bots: Per-Project Channel Configuration
+
+**Added April 2026** — If you run multiple Claude Code instances (different projects, different agents), each can have its own Telegram bot. The key is the `TELEGRAM_STATE_DIR` environment variable.
+
+### Why You Need This
+
+The Telegram Bot API allows only **one long-polling consumer per bot token**. If two Claude Code sessions try to use the same bot, the second one gets HTTP 409 Conflict. You need separate bots for separate sessions.
+
+### Setup
+
+**1. Create a separate bot** via @BotFather for each project/agent.
+
+**2. Set `TELEGRAM_STATE_DIR`** in each project's `.claude/settings.local.json`:
+
+```json
+{
+  "env": {
+    "TELEGRAM_STATE_DIR": "/path/to/your/project/.claude/channels/telegram"
+  },
+  "channelsEnabled": true,
+  "enabledPlugins": {
+    "telegram@claude-code-plugins": true
+  }
+}
+```
+
+**3. Create the state directory** with `.env` and `access.json`:
+
+```bash
+mkdir -p /path/to/your/project/.claude/channels/telegram
+
+# Bot token
+echo "TELEGRAM_BOT_TOKEN=YOUR_PROJECT_BOT_TOKEN" > /path/to/your/project/.claude/channels/telegram/.env
+chmod 600 /path/to/your/project/.claude/channels/telegram/.env
+
+# Access control
+cat > /path/to/your/project/.claude/channels/telegram/access.json << 'EOF'
+{
+  "dmPolicy": "allowlist",
+  "allowFrom": ["YOUR_TELEGRAM_USER_ID"],
+  "groups": {},
+  "pending": {}
+}
+EOF
+```
+
+**4. Launch with `--channels`**:
+
+```bash
+cd /path/to/your/project
+claude --channels
+```
+
+Each session reads its own `TELEGRAM_STATE_DIR`, uses its own bot token, maintains its own access list. Multiple agents on the same machine run simultaneously without conflict.
+
+### How It Works
+
+The Telegram plugin (`server.ts`, line 26) checks `TELEGRAM_STATE_DIR` first, falling back to `~/.claude/channels/telegram/`:
+
+```typescript
+const STATE_DIR = process.env.TELEGRAM_STATE_DIR
+  ?? join(homedir(), '.claude', 'channels', 'telegram')
+```
+
+CC injects `settings.local.json` env vars into the plugin's process environment, so `TELEGRAM_STATE_DIR` propagates automatically.
+
+### Known Issue: `/telegram:access` Skill
+
+The built-in `/telegram:access` skill **hardcodes** `~/.claude/channels/telegram/access.json` and does not read `TELEGRAM_STATE_DIR` ([#42641](https://github.com/anthropics/claude-code/issues/42641)). Workaround: edit `access.json` manually at your project's state directory instead of using the skill.
+
+### Example: Two Agents, Two Bots
+
+```
+Agent A (~/project-alpha/)
+  .claude/settings.local.json → TELEGRAM_STATE_DIR=~/project-alpha/.claude/channels/telegram
+  .claude/channels/telegram/.env → TELEGRAM_BOT_TOKEN=111:AAA...
+  Launch: cd ~/project-alpha && claude --channels
+
+Agent B (~/project-beta/)
+  .claude/settings.local.json → TELEGRAM_STATE_DIR=~/project-beta/.claude/channels/telegram
+  .claude/channels/telegram/.env → TELEGRAM_BOT_TOKEN=222:BBB...
+  Launch: cd ~/project-beta && claude --channels
+```
+
+Both run simultaneously. Messages to Bot A reach Agent A. Messages to Bot B reach Agent B. No conflicts.
+
+---
+
+## Network Issues: DPI / SNI Inspection
+
+**Added April 2026** — Institutional networks (universities, corporate offices) may silently block Telegram Bot API traffic using deep packet inspection (DPI) with SNI filtering.
+
+### Symptoms
+
+- Bot token is correct, access configured, plugin loads — but **no messages arrive**
+- No error messages anywhere (silent drop)
+- Same setup works fine on home network or phone hotspot
+- `curl https://api.telegram.org/bot<TOKEN>/getMe` hangs or times out
+
+### Diagnosis
+
+Test if the network blocks Telegram's API endpoint:
+
+```bash
+# Quick connectivity test
+curl -v --max-time 5 https://api.telegram.org/bot<YOUR_TOKEN>/getMe
+
+# If this hangs or returns connection reset, the network is blocking it
+# If it returns JSON with bot info, the network is fine
+```
+
+SNI-based DPI inspects the TLS Client Hello packet's Server Name Indication field. When it sees `api.telegram.org`, the connection is dropped or reset — before any encrypted data is exchanged. The bot plugin retries silently, never surfacing an error.
+
+### Workaround: Cloudflare WARP
+
+[Cloudflare WARP](https://1.1.1.1/) tunnels all traffic through Cloudflare's network, bypassing SNI inspection:
+
+```bash
+# Install (macOS)
+brew install cloudflare-warp
+
+# Connect
+warp-cli connect
+
+# Verify
+warp-cli status
+# → Status update: Connected
+
+# Test Telegram again
+curl --max-time 5 https://api.telegram.org/bot<YOUR_TOKEN>/getMe
+# → Should now return JSON
+```
+
+WARP is free, runs as a lightweight daemon, and doesn't noticeably affect latency. Leave it running whenever you're on an institutional network.
+
+### Checking WARP Status Programmatically
+
+```bash
+# In your launch script or alias
+if ! warp-cli status 2>/dev/null | grep -q "Connected"; then
+    echo "WARNING: Cloudflare WARP not connected — Telegram may be blocked"
+    echo "Run: warp-cli connect"
+fi
+```
+
+### Related
+
+- [#44395](https://github.com/anthropics/claude-code/issues/44395) — Our filed issue with full diagnostic and workaround
 
 ---
 
